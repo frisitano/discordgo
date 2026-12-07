@@ -39,6 +39,8 @@ var ErrWSNotFound = errors.New("no websocket connection exists")
 // more than the total shard count
 var ErrWSShardBounds = errors.New("ShardID must be less than ShardCount")
 
+const maxGatewayPayloadBytes = 64 << 20
+
 type resumePacket struct {
 	Op   int `json:"op"`
 	Data struct {
@@ -49,14 +51,19 @@ type resumePacket struct {
 }
 
 func (s *Session) closeZLib() {
+	s.zlibMu.Lock()
+	defer s.zlibMu.Unlock()
+	if s.zlibPipeReader != nil {
+		_ = s.zlibPipeReader.Close()
+	}
+	if s.zlibPipeWriter != nil {
+		_ = s.zlibPipeWriter.Close()
+	}
 	if s.zlibReader != nil {
 		_ = s.zlibReader.Close()
 	}
-	if s.zlibReader != nil {
-		_ = s.zlibPipeReader.Close()
-		_ = s.zlibPipeWriter.Close()
-	}
 	s.zlibJSON = nil
+	s.zlibLimit = nil
 	s.zlibPipeReader = nil
 	s.zlibPipeWriter = nil
 	s.zlibReader = nil
@@ -138,8 +145,8 @@ func (s *Session) Open() error {
 
 	// coder/websocket defaults to a 32 KiB read limit, which is far too small
 	// for Discord's READY messages, which can be massive... disable the limit
-	// entirely.
-	s.wsConn.SetReadLimit(-1)
+	// only up to our explicit compressed-frame budget.
+	s.wsConn.SetReadLimit(maxGatewayPayloadBytes)
 
 	s.wsConnCtx, s.wsConnCancel = context.WithCancel(context.Background())
 
@@ -288,6 +295,14 @@ func (s *Session) listen(ctx context.Context, wsConn *websocket.Conn, listening 
 	for {
 
 		messageType, message, err := wsConn.Read(ctx)
+		if err == nil {
+			select {
+			case <-listening:
+				return
+			default:
+				_, err = s.onEvent(messageType, message, false)
+			}
+		}
 
 		if err != nil {
 
@@ -306,7 +321,10 @@ func (s *Session) listen(ctx context.Context, wsConn *websocket.Conn, listening 
 
 				// There has been an error reading, close the websocket so that
 				// OnDisconnect event is emitted.
-				err := s.Close()
+				closed, err := s.closeIfCurrent(wsConn, websocket.StatusNormalClosure)
+				if !closed {
+					return
+				}
 				if err != nil {
 					s.log(LogWarning, "error closing session connection, %s", err)
 				}
@@ -325,15 +343,6 @@ func (s *Session) listen(ctx context.Context, wsConn *websocket.Conn, listening 
 			return
 		}
 
-		select {
-
-		case <-listening:
-			return
-
-		default:
-			s.onEvent(messageType, message, false)
-
-		}
 	}
 }
 
@@ -753,7 +762,10 @@ func (s *Session) SubscribeGuild(dat GuildSubscribeData) (err error) {
 //
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
-func (s *Session) onEvent(messageType websocket.MessageType, message []byte, isOnConnect bool) (*Event, error) {
+func (s *Session) decodeGatewayEvent(messageType websocket.MessageType, message []byte) (*Event, error) {
+	s.zlibMu.Lock()
+	defer s.zlibMu.Unlock()
+
 	var err error
 
 	// Decode the event into an Event struct.
@@ -761,8 +773,23 @@ func (s *Session) onEvent(messageType websocket.MessageType, message []byte, isO
 
 	// If this is a compressed message, uncompress it.
 	if messageType == websocket.MessageBinary {
+		writer, reader := s.zlibPipeWriter, s.zlibPipeReader
+		if writer == nil || reader == nil {
+			return nil, errors.New("Discord compressed stream unavailable")
+		}
+		expired := make(chan struct{})
+		timer := time.AfterFunc(5*time.Second, func() {
+			_ = reader.CloseWithError(context.DeadlineExceeded)
+			_ = writer.CloseWithError(context.DeadlineExceeded)
+			close(expired)
+		})
+		defer func() {
+			if !timer.Stop() {
+				<-expired
+			}
+		}()
 		go func() {
-			_, innerErr := s.zlibPipeWriter.Write(message)
+			_, innerErr := writer.Write(message)
 			if innerErr != nil {
 				s.log(LogError, "error writing websocket message to zlib pipe: %v", innerErr)
 			}
@@ -775,18 +802,44 @@ func (s *Session) onEvent(messageType websocket.MessageType, message []byte, isO
 				s.zlibReader = nil
 				return nil, err
 			}
-			s.zlibJSON = json.NewDecoder(s.zlibReader)
+			s.zlibLimit = &io.LimitedReader{R: s.zlibReader, N: maxGatewayPayloadBytes + 1}
+			s.zlibJSON = json.NewDecoder(s.zlibLimit)
 		}
 
+		// Account for decoder read-ahead before granting the next event budget.
+		buffered, _ := io.Copy(io.Discard, s.zlibJSON.Buffered())
+		s.zlibLimit.N = maxGatewayPayloadBytes + 1 - buffered
+		if s.zlibLimit.N <= 0 {
+			return nil, errors.New("Discord gateway payload exceeds byte limit")
+		}
+		before := s.zlibJSON.InputOffset()
 		if err = s.zlibJSON.Decode(&e); err != nil {
 			s.log(LogError, "error decoding websocket message, %s", err)
 			return e, err
 		}
+		if s.zlibJSON.InputOffset()-before > maxGatewayPayloadBytes {
+			return nil, errors.New("Discord gateway payload exceeds byte limit")
+		}
 	} else {
+		if len(message) > maxGatewayPayloadBytes {
+			return nil, errors.New("Discord gateway payload exceeds byte limit")
+		}
 		if err = json.Unmarshal(message, &e); err != nil {
 			s.log(LogError, "error decoding websocket message, %s", err)
 			return e, err
 		}
+	}
+
+	if e == nil {
+		return nil, errors.New("empty Discord gateway event")
+	}
+	return e, nil
+}
+
+func (s *Session) onEvent(messageType websocket.MessageType, message []byte, isOnConnect bool) (*Event, error) {
+	e, err := s.decodeGatewayEvent(messageType, message)
+	if err != nil {
+		return nil, err
 	}
 
 	s.log(LogDebug, "Op: %d, Seq: %d, Type: %s, Data: %s\n\n", e.Operation, e.Sequence, e.Type, string(e.RawData))
@@ -1170,11 +1223,20 @@ func (s *Session) Close() error {
 // CloseWithCode closes a websocket using the provided closeCode and stops all
 // listening/heartbeat goroutines.
 // TODO: Add support for Voice WS/UDP connections
-func (s *Session) CloseWithCode(closeCode websocket.StatusCode) (err error) {
+func (s *Session) CloseWithCode(closeCode websocket.StatusCode) error {
+	_, err := s.closeIfCurrent(nil, closeCode)
+	return err
+}
+
+func (s *Session) closeIfCurrent(expected *websocket.Conn, closeCode websocket.StatusCode) (closed bool, err error) {
 
 	s.log(LogInformational, "called")
 	s.Lock()
-
+	if expected != nil && s.wsConn != expected {
+		s.Unlock()
+		return false, nil
+	}
+	closed = true
 	s.DataReady = false
 
 	if s.listening != nil {

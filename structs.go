@@ -14,6 +14,7 @@ package discordgo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -136,6 +137,8 @@ type Session struct {
 
 	zlibReader     io.ReadCloser
 	zlibJSON       *json.Decoder
+	zlibLimit      *io.LimitedReader
+	zlibMu         sync.Mutex
 	zlibPipeReader *io.PipeReader
 	zlibPipeWriter *io.PipeWriter
 
@@ -1823,6 +1826,7 @@ type Relationship struct {
 // A TooManyRequests struct holds information received from Discord
 // when receiving a HTTP 429 response.
 type TooManyRequests struct {
+	Global     bool          `json:"global"`
 	Bucket     string        `json:"bucket"`
 	Message    string        `json:"message"`
 	RetryAfter time.Duration `json:"retry_after"`
@@ -1832,6 +1836,7 @@ type TooManyRequests struct {
 // into a time.Duration on TooManyRequests.
 func (t *TooManyRequests) UnmarshalJSON(b []byte) error {
 	u := struct {
+		Global     bool    `json:"global"`
 		Bucket     string  `json:"bucket"`
 		Message    string  `json:"message"`
 		RetryAfter float64 `json:"retry_after"`
@@ -1841,6 +1846,10 @@ func (t *TooManyRequests) UnmarshalJSON(b []byte) error {
 		return err
 	}
 
+	if math.IsNaN(u.RetryAfter) || math.IsInf(u.RetryAfter, 0) || u.RetryAfter < 0 || u.RetryAfter > maxRESTCooldown.Seconds() {
+		return errors.New("invalid Discord cooldown")
+	}
+	t.Global = u.Global
 	t.Bucket = u.Bucket
 	t.Message = u.Message
 	whole, frac := math.Modf(u.RetryAfter)

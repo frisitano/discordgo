@@ -246,7 +246,7 @@ func (s *Session) loadMainPage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to fetch main page: %w", err)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := readDroidBody(resp)
 	_ = resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("failed to read main page: %w", err)
@@ -288,7 +288,7 @@ func (s *Session) loadMainPage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to fetch JS: %w", err)
 	}
-	jsData, err := io.ReadAll(jsResp.Body)
+	jsData, err := readDroidBody(jsResp)
 	_ = jsResp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("failed to read JS: %w", err)
@@ -386,4 +386,19 @@ func (s *Session) MessageReactionRemoveUser(guildID, channelID, messageID, emoji
 		)
 	}
 	return s.MessageReactionRemove(channelID, messageID, emojiID, userID, options...)
+}
+
+// Bootstrap HTML and JavaScript bypass REST, so enforce their own input cap.
+func readDroidBody(resp *http.Response) ([]byte, error) {
+	if resp.ContentLength > maxRESTResponseBytes {
+		return nil, fmt.Errorf("Discord bootstrap exceeds byte limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRESTResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRESTResponseBytes {
+		return nil, fmt.Errorf("Discord bootstrap exceeds byte limit")
+	}
+	return data, nil
 }

@@ -1,6 +1,8 @@
 package discordgo
 
 import (
+	"context"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -121,6 +123,10 @@ type Bucket struct {
 // and locks up the whole thing in case if there's a global ratelimit.
 func (b *Bucket) Release(headers http.Header) error {
 	defer b.Unlock()
+	return b.updateHeaders(headers)
+}
+
+func (b *Bucket) updateHeaders(headers http.Header) error {
 
 	// Check if the bucket uses a custom ratelimiter
 	if rl := b.customRateLimit; rl != nil {
@@ -150,8 +156,8 @@ func (b *Bucket) Release(headers http.Header) error {
 	// If Retry-After after is not proided, it will update the reset time from X-RateLimit-Reset
 	if resetAfter != "" {
 		parsedAfter, err := strconv.ParseFloat(resetAfter, 64)
-		if err != nil {
-			return err
+		if err != nil || math.IsNaN(parsedAfter) || math.IsInf(parsedAfter, 0) || parsedAfter < 0 || parsedAfter > maxRESTCooldown.Seconds() {
+			return errors.New("invalid Discord cooldown")
 		}
 
 		whole, frac := math.Modf(parsedAfter)
@@ -159,7 +165,12 @@ func (b *Bucket) Release(headers http.Header) error {
 
 		// Lock either this single bucket or all buckets
 		if global != "" {
-			atomic.StoreInt64(b.global, resetAt.UnixNano())
+			for {
+				old := atomic.LoadInt64(b.global)
+				if old >= resetAt.UnixNano() || atomic.CompareAndSwapInt64(b.global, old, resetAt.UnixNano()) {
+					break
+				}
+			}
 		} else {
 			b.reset = resetAt
 		}
@@ -194,4 +205,45 @@ func (b *Bucket) Release(headers http.Header) error {
 	}
 
 	return nil
+}
+
+// lockBucketContext bounds both lock contention and cooldown waits. A cancelled
+// caller never consumes a request allowance.
+func (r *RateLimiter) lockBucketContext(ctx context.Context, b *Bucket) error {
+	for !b.TryLock() {
+		if err := waitREST(ctx, 5*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			b.Unlock()
+			return err
+		}
+		wait := r.GetWaitTime(b, 1)
+		if wait <= 0 {
+			b.Remaining--
+			return nil
+		}
+		if err := waitREST(ctx, wait); err != nil {
+			b.Unlock()
+			return err
+		}
+	}
+}
+func (r *RateLimiter) recordCooldownLocked(b *Bucket, delay time.Duration, global bool) {
+	until := time.Now().Add(delay)
+	b.Remaining = 0
+	if global {
+		for {
+			old := atomic.LoadInt64(r.global)
+			if old >= until.UnixNano() || atomic.CompareAndSwapInt64(r.global, old, until.UnixNano()) {
+				break
+			}
+		}
+	} else {
+		if until.After(b.reset) {
+			b.reset = until
+		}
+	}
 }

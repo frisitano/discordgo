@@ -249,7 +249,8 @@ type File struct {
 
 // MessageSend stores all parameters you can send with ChannelMessageSendComplex.
 type MessageSend struct {
-	Nonce string `json:"nonce,omitempty"`
+	Nonce        string `json:"nonce,omitempty"`
+	EnforceNonce bool   `json:"enforce_nonce,omitempty"`
 
 	Content         string                  `json:"content"`
 	Embeds          []*MessageEmbed         `json:"embeds,omitempty"`

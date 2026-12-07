@@ -21,8 +21,8 @@ import (
 	_ "image/jpeg" // For JPEG decoding
 	_ "image/png"  // For PNG decoding
 	"io"
-	"io/ioutil"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -230,160 +230,190 @@ func (s *Session) RequestWithBucketID(method, urlStr string, data interface{}, b
 // Preferably use the other Request* methods but this lets you send JSON directly if that's what you have.
 // Sequence is the sequence number, if it fails with a 502 it will
 // retry with sequence+1 until it either succeeds or sequence >= session.MaxRestRetries
-func (s *Session) RequestRaw(method, urlStr, contentType string, b []byte, bucketID string, sequence int, options ...RequestOption) (response []byte, err error) {
+func (s *Session) RequestRaw(method, urlStr, contentType string, b []byte, bucketID string, sequence int, options ...RequestOption) ([]byte, error) {
 	if bucketID == "" {
 		bucketID = strings.SplitN(urlStr, "?", 2)[0]
 	}
-	return s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucket(bucketID), sequence, options...)
+	return s.requestWithBucket(method, urlStr, contentType, b, s.Ratelimiter.GetBucket(bucketID), sequence, false, options...)
 }
 
-// RequestWithLockedBucket makes a request using a bucket that's already been locked
-func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b []byte, bucket *Bucket, sequence int, options ...RequestOption) (response []byte, err error) {
-	if s.Debug {
-		log.Printf("API REQUEST %8s :: %s\n", method, urlStr)
-		log.Printf("API REQUEST  PAYLOAD :: [%s]\n", string(b))
+// RequestWithLockedBucket accepts an already locked bucket for compatibility.
+func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b []byte, bucket *Bucket, sequence int, options ...RequestOption) ([]byte, error) {
+	return s.requestWithBucket(method, urlStr, contentType, b, bucket, sequence, true, options...)
+}
+
+const maxRESTElapsed = 30 * time.Second
+const maxRESTResponseBytes = 16 << 20
+const maxRESTCooldown = 24 * time.Hour
+
+func waitREST(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
 	}
+}
 
-	req, err := http.NewRequest(method, urlStr, bytes.NewBuffer(b))
-	if err != nil {
-		bucket.Release(nil)
-		return
-	}
-
-	// Not used on initial login..
-	// TODO: Verify if a login, otherwise complain about no-token
-	s.tokenLock.RLock()
-	token := s.Token
-	s.tokenLock.RUnlock()
-	if token != "" {
-		req.Header.Set("authorization", token)
-	}
-
-	// Discord's API returns a 400 Bad Request is Content-Type is set, but the
-	// request body is empty.
-	if b != nil {
-		req.Header.Set("Content-Type", contentType)
-	}
-
-	// TODO: Make a configurable static variable.
-	req.Header.Set("User-Agent", s.UserAgent)
-
-	if s.IsUser {
-		headers := s.fetchHeaders
-		if strings.HasPrefix(urlStr, "https://cdn.discordapp.com") {
-			headers = s.downloadHeaders
-		}
-		for key, value := range headers {
-			req.Header.Set(key, value)
-		}
-	}
-
-	cfg := newRequestConfig(s, req)
-	for _, opt := range options {
-		opt(cfg)
-	}
-	req = cfg.Request
-
-	if s.Debug {
-		for k, v := range req.Header {
-			log.Printf("API REQUEST   HEADER :: [%s] = %+v\n", k, v)
-		}
-	}
-
-	logBody := b
-	if contentType != "application/json" {
-		logBody = []byte(fmt.Sprintf("%d bytes of %s", len(logBody), contentType))
-	}
-	s.log(LogDebug, "Requesting %s %s with %s", req.Method, req.URL.String(), logBody)
-	resp, err := cfg.Client.Do(req)
-	if err != nil {
-		bucket.Release(nil)
-		return
-	}
-	defer func() {
-		err2 := resp.Body.Close()
-		if s.Debug && err2 != nil {
-			log.Println("error closing resp body")
-		}
-	}()
-
-	err = bucket.Release(resp.Header)
-	if err != nil {
-		return
-	}
-
-	response, err = ioutil.ReadAll(resp.Body)
-	if s.RESTResponseHook != nil {
-		s.RESTResponseHook(req, resp, response)
-	}
-	if err != nil {
-		return
-	}
-	s.log(LogDebug, "Response to %s %s: %d / %s", req.Method, req.URL.String(), resp.StatusCode, response)
-
-	if s.Debug {
-
-		log.Printf("API RESPONSE  STATUS :: %s\n", resp.Status)
-		for k, v := range resp.Header {
-			log.Printf("API RESPONSE  HEADER :: [%s] = %+v\n", k, v)
-		}
-		log.Printf("API RESPONSE    BODY :: [%s]\n\n\n", response)
-	}
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusCreated:
-	case http.StatusNoContent:
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		// Retry sending request if possible
-		if sequence < cfg.MaxRestRetries {
-
-			s.log(LogInformational, "%s Failed (%s), Retrying...", urlStr, resp.Status)
-			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence+1, options...)
-		} else {
-			err = newRestError(req, resp, response)
-		}
-	case http.StatusTooManyRequests:
-		rl := TooManyRequests{}
-		err = Unmarshal(response, &rl)
+func (s *Session) requestWithBucket(method, urlStr, contentType string, b []byte, bucket *Bucket, sequence int, locked bool, options ...RequestOption) ([]byte, error) {
+	var budget context.Context
+	for {
+		req, err := http.NewRequest(method, urlStr, bytes.NewBuffer(b))
 		if err != nil {
-			if !cfg.ShouldRetryOnRateLimit || sequence >= cfg.MaxRestRetries {
-				s.log(LogError, "rate limit unmarshal error, %s", err)
-				return
+			if locked {
+				_ = bucket.Release(nil)
 			}
-			retryAfter := defaultNonJSONRateLimitRetryAfter
-			if seconds, parseErr := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); parseErr == nil && seconds > 0 {
-				retryAfter = time.Duration(seconds * float64(time.Second))
+			return nil, err
+		}
+
+		// Not used on initial login..
+		// TODO: Verify if a login, otherwise complain about no-token
+		s.tokenLock.RLock()
+		token := s.Token
+		s.tokenLock.RUnlock()
+		if token != "" {
+			req.Header.Set("authorization", token)
+		}
+
+		// Discord's API returns a 400 Bad Request is Content-Type is set, but the
+		// request body is empty.
+		if b != nil {
+			req.Header.Set("Content-Type", contentType)
+		}
+
+		// TODO: Make a configurable static variable.
+		req.Header.Set("User-Agent", s.UserAgent)
+
+		if s.IsUser {
+			headers := s.fetchHeaders
+			if strings.HasPrefix(urlStr, "https://cdn.discordapp.com") {
+				headers = s.downloadHeaders
 			}
-			s.log(LogInformational, "Rate Limiting %s with a non-JSON response, retry in %v", urlStr, retryAfter)
-			time.Sleep(retryAfter)
-			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence+1, options...)
-			return
+			for key, value := range headers {
+				req.Header.Set(key, value)
+			}
 		}
 
-		if cfg.ShouldRetryOnRateLimit {
-			s.log(LogInformational, "Rate Limiting %s, retry in %v", urlStr, rl.RetryAfter)
-			s.handleEvent(rateLimitEventType, &RateLimit{TooManyRequests: &rl, URL: urlStr})
-
-			time.Sleep(rl.RetryAfter)
-			// we can make the above smarter
-			// this method can cause longer delays than required
-
-			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence, options...)
-		} else {
-			err = &RateLimitError{&RateLimit{TooManyRequests: &rl, URL: urlStr}}
+		cfg := newRequestConfig(s, req)
+		for _, opt := range options {
+			opt(cfg)
 		}
-	case http.StatusUnauthorized:
-		if strings.Index(s.Token, "Bot ") != 0 {
-			s.log(LogInformational, ErrUnauthorized.Error())
-			err = ErrUnauthorized
+		req = cfg.Request
+		if budget == nil {
+			var cancel context.CancelFunc
+			budget, cancel = context.WithTimeout(req.Context(), maxRESTElapsed)
+			defer cancel()
 		}
-		fallthrough
-	default: // Error condition
-		err = newRestError(req, resp, response)
+		req = req.WithContext(budget)
+		if !locked {
+			if err = s.Ratelimiter.lockBucketContext(budget, bucket); err != nil {
+				return nil, err
+			}
+		}
+		locked = false
+
+		if s.Debug {
+			for k, v := range req.Header {
+				log.Printf("API REQUEST   HEADER :: [%s] = %+v\n", k, v)
+			}
+		}
+
+		logBody := b
+		if contentType != "application/json" {
+			logBody = []byte(fmt.Sprintf("%d bytes of %s", len(logBody), contentType))
+		}
+		s.log(LogDebug, "Requesting %s %s with %s", req.Method, req.URL.String(), logBody)
+
+		resp, err := cfg.Client.Do(req)
+		if err != nil {
+			_ = bucket.Release(nil)
+			return nil, err
+		}
+		// Publish a header-known global cooldown before reading the body. Keep
+		// this route locked until the bounded body and all cooldowns are recorded.
+		if resp.StatusCode == 429 && (resp.Header.Get("X-RateLimit-Global") == "true" || resp.Header.Get("X-RateLimit-Scope") == "global") {
+			if seconds, e := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); e == nil && seconds >= 0 && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) && seconds <= maxRESTCooldown.Seconds() {
+				s.Ratelimiter.recordCooldownLocked(bucket, time.Duration(seconds*float64(time.Second)), true)
+			}
+		}
+		response, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRESTResponseBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			_ = bucket.Release(resp.Header)
+			return nil, readErr
+		}
+		if len(response) > maxRESTResponseBytes {
+			_ = bucket.Release(resp.Header)
+			return nil, errors.New("Discord REST response exceeds byte limit")
+		}
+		releaseErr := bucket.updateHeaders(resp.Header)
+		var rl TooManyRequests
+		var delay time.Duration
+		var parseErr error
+		if resp.StatusCode == 429 {
+			rl, delay, parseErr = parseRESTCooldown(resp.Header, response)
+			if parseErr == nil {
+				global := rl.Global || resp.Header.Get("X-RateLimit-Global") == "true" || resp.Header.Get("X-RateLimit-Scope") == "global"
+				s.Ratelimiter.recordCooldownLocked(bucket, delay, global)
+			}
+		}
+		bucket.Unlock()
+		if releaseErr != nil {
+			return nil, releaseErr
+		}
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if s.RESTResponseHook != nil {
+			s.RESTResponseHook(req, resp, response)
+		}
+		switch resp.StatusCode {
+		case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+			return response, nil
+		case http.StatusTooManyRequests:
+			if !cfg.ShouldRetryOnRateLimit || sequence >= min(max(cfg.MaxRestRetries, 0), 10) {
+				return nil, &RateLimitError{&RateLimit{TooManyRequests: &rl, URL: urlStr}}
+			}
+			if err = waitREST(budget, delay); err != nil {
+				return nil, err
+			}
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if sequence >= min(max(cfg.MaxRestRetries, 0), 10) {
+				return nil, newRestError(req, resp, response)
+			}
+			if err = waitREST(budget, time.Duration(1<<min(sequence, 4))*250*time.Millisecond); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, newRestError(req, resp, response)
+		}
+		sequence++
 	}
+}
 
-	return
+func parseRESTCooldown(headers http.Header, body []byte) (TooManyRequests, time.Duration, error) {
+	var rl TooManyRequests
+	err := Unmarshal(body, &rl)
+	delay := defaultNonJSONRateLimitRetryAfter
+	if err == nil {
+		delay = rl.RetryAfter
+	}
+	if value := headers.Get("Retry-After"); value != "" {
+		seconds, e := strconv.ParseFloat(value, 64)
+		if e != nil || seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds > maxRESTCooldown.Seconds() {
+			return rl, 0, errors.New("invalid Discord cooldown")
+		}
+		delay = max(delay, time.Duration(seconds*float64(time.Second)))
+	} else if err != nil {
+		return rl, 0, err
+	}
+	if delay < 0 || delay > maxRESTCooldown {
+		return rl, 0, errors.New("invalid Discord cooldown")
+	}
+	rl.RetryAfter = delay
+	return rl, delay, nil
 }
 
 func unmarshal(data []byte, v interface{}) error {
@@ -2100,6 +2130,9 @@ var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
 // channelID : The ID of a Channel.
 // data      : The message struct to send.
 func (s *Session) ChannelMessageSendComplex(channelID string, data *MessageSend, options ...RequestOption) (st *Message, err error) {
+	if data.Nonce != "" {
+		data.EnforceNonce = true
+	}
 	// TODO: Remove this when compatibility is not required.
 	if data.Embed != nil {
 		if data.Embeds == nil {
